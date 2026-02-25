@@ -24,10 +24,16 @@ import { format } from 'date-fns';
 import { ko } from 'date-fns/locale';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import { createClient } from '@supabase/supabase-js';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
+
+// Supabase configuration
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const supabase = (supabaseUrl && supabaseAnonKey) ? createClient(supabaseUrl, supabaseAnonKey) : null;
 
 interface Announcement {
   id: number;
@@ -55,7 +61,9 @@ export default function App() {
 
   useEffect(() => {
     fetchAnnouncements();
-    setupWebSocket();
+    if (!supabase) {
+      setupWebSocket();
+    }
     return () => wsRef.current?.close();
   }, []);
 
@@ -90,11 +98,23 @@ export default function App() {
   };
 
   const fetchAnnouncements = async () => {
+    setLoading(true);
     try {
-      const res = await fetch('/api/announcements');
-      const data = await res.json();
-      setAnnouncements(data);
-      setPopupAnnouncements(data.filter((a: Announcement) => a.isPopup === 1));
+      if (supabase) {
+        const { data, error } = await supabase
+          .from('announcements')
+          .select('*')
+          .order('createdAt', { ascending: false });
+        
+        if (error) throw error;
+        setAnnouncements(data || []);
+        setPopupAnnouncements((data || []).filter(a => a.isPopup === 1));
+      } else {
+        const res = await fetch('/api/announcements');
+        const data = await res.json();
+        setAnnouncements(data);
+        setPopupAnnouncements(data.filter((a: Announcement) => a.isPopup === 1));
+      }
     } catch (err) {
       console.error('Failed to fetch', err);
     } finally {
@@ -113,42 +133,105 @@ export default function App() {
     }
   };
 
+  const uploadImageToSupabase = async (file: File) => {
+    if (!supabase) return null;
+    const fileExt = file.name.split('.').pop();
+    const fileName = `${Math.random()}.${fileExt}`;
+    const filePath = `announcements/${fileName}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from('images')
+      .upload(filePath, file);
+
+    if (uploadError) throw uploadError;
+
+    const { data } = supabase.storage
+      .from('images')
+      .getPublicUrl(filePath);
+
+    return data.publicUrl;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const data = new FormData();
-    data.append('title', formData.title);
-    data.append('content', formData.content);
-    data.append('isPopup', formData.isPopup ? '1' : '0');
-    data.append('password', '0070');
-    if (formData.imageUrl) {
-      data.append('imageUrl', formData.imageUrl);
-    }
-    if (selectedFile) {
-      data.append('image', selectedFile);
-    }
-
-    const url = editingId ? `/api/announcements/${editingId}` : '/api/announcements';
-    const method = editingId ? 'PUT' : 'POST';
+    setLoading(true);
 
     try {
-      const res = await fetch(url, { method, body: data });
-      if (res.ok) {
-        fetchAnnouncements();
-        setShowForm(false);
-        setEditingId(null);
-        setFormData({ title: '', content: '', isPopup: false, imageUrl: null });
-        setSelectedFile(null);
+      if (supabase) {
+        let imageUrl = formData.imageUrl;
+        if (selectedFile) {
+          imageUrl = await uploadImageToSupabase(selectedFile);
+        }
+
+        if (editingId) {
+          const { error } = await supabase
+            .from('announcements')
+            .update({
+              title: formData.title,
+              content: formData.content,
+              isPopup: formData.isPopup ? 1 : 0,
+              imageUrl
+            })
+            .eq('id', editingId);
+          if (error) throw error;
+        } else {
+          const { error } = await supabase
+            .from('announcements')
+            .insert([{
+              title: formData.title,
+              content: formData.content,
+              isPopup: formData.isPopup ? 1 : 0,
+              imageUrl
+            }]);
+          if (error) throw error;
+        }
+      } else {
+        const data = new FormData();
+        data.append('title', formData.title);
+        data.append('content', formData.content);
+        data.append('isPopup', formData.isPopup ? '1' : '0');
+        data.append('password', '0070');
+        if (formData.imageUrl) {
+          data.append('imageUrl', formData.imageUrl);
+        }
+        if (selectedFile) {
+          data.append('image', selectedFile);
+        }
+
+        const url = editingId ? `/api/announcements/${editingId}` : '/api/announcements';
+        const method = editingId ? 'PUT' : 'POST';
+
+        const res = await fetch(url, { method, body: data });
+        if (!res.ok) throw new Error('Failed to submit');
       }
+
+      await fetchAnnouncements();
+      setShowForm(false);
+      setEditingId(null);
+      setFormData({ title: '', content: '', isPopup: false, imageUrl: null });
+      setSelectedFile(null);
     } catch (err) {
       console.error('Submit failed', err);
+      alert('등록에 실패했습니다. 설정을 확인해주세요.');
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleDelete = async (id: number) => {
     if (!confirm('정말 삭제하시겠습니까?')) return;
     try {
-      const res = await fetch(`/api/announcements/${id}?password=0070`, { method: 'DELETE' });
-      if (res.ok) fetchAnnouncements();
+      if (supabase) {
+        const { error } = await supabase
+          .from('announcements')
+          .delete()
+          .eq('id', id);
+        if (error) throw error;
+      } else {
+        const res = await fetch(`/api/announcements/${id}?password=0070`, { method: 'DELETE' });
+        if (!res.ok) throw new Error('Delete failed');
+      }
+      fetchAnnouncements();
     } catch (err) {
       console.error('Delete failed', err);
     }
